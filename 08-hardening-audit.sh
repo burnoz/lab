@@ -43,6 +43,17 @@
 #     [6] IPS enabled
 #     [7] Antivirus enabled
 #     [8] Default admin renombrado
+#   Linux Server:
+#     [1] Root login por SSH deshabilitado
+#     [2] PasswordAuthentication deshabilitado (solo llaves)
+#     [3] ClientAliveInterval configurado (timeout)
+#     [4] Firewall local activo (ufw / nftables)
+#     [5] Protección brute-force (Fail2ban / SSHGuard) activa
+#     [6] Solo 'root' con UID 0
+#     [7] Sin contraseñas vacías en /etc/shadow
+#     [8] NTP sincronizado
+#     [9] Actualizaciones automáticas de seguridad (unattended-upgrades)
+#     [10] Logging a syslog remoto (rsyslog)
 # ==============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -309,39 +320,54 @@ audit_fortinet() {
 audit_fortinet "$LAB_FIREWALL_IP"
 
 # ------------------------------------------------------------------------------
-# PASO 3.5: Auditoría Linux Server
+# PASO 3.5: Auditoría de Servidores Debian (10 controles CIS)
 # ------------------------------------------------------------------------------
-section "Paso 3.5: Auditoría de Servidor Linux"
+section "Paso 3.5: Auditoría de Servidores Debian"
 
-run_linux() {
+run_debian() {
     local host="$1"
     local cmd="$2"
-    sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null \
-        -o ConnectTimeout=5 \
-        "$SSH_USER@$host" "$cmd" 2>/dev/null
+    local user="${LINUX_USER:-$SSH_USER}"
+    local pass="${LINUX_PASS:-$SSH_PASS}"
+    local ssh_opts=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5)
+
+    if [[ -n "${LINUX_KEY:-}" ]]; then
+        ssh "${ssh_opts[@]}" -i "$LINUX_KEY" "$user@$host" "$cmd" 2>/dev/null
+    else
+        sshpass -p "$pass" ssh "${ssh_opts[@]}" "$user@$host" "$cmd" 2>/dev/null
+    fi
 }
 
-audit_linux() {
+audit_debian() {
     local host="$1"
     local name="$2"
     local report="$LAB_LOOT_DIR/hardening-$name.txt"
 
     info "=== Auditando $name ($host) ==="
 
-    # Batch commands in a single SSH call for speed
+    # Recolectar toda la configuración en 1 sola sesión SSH
     local sys_data
-    sys_data=$(run_linux "$host" '
-        echo "===SSHD==="; sudo -n sshd -T 2>/dev/null || cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null
-        echo "===FW==="; sudo -n ufw status 2>/dev/null || firewall-cmd --state 2>/dev/null
-        echo "===F2B==="; systemctl is-active fail2ban 2>/dev/null
-        echo "===UID0==="; awk -F: "(\$3 == 0) {print \$1}" /etc/passwd
-        echo "===NTP==="; timedatectl show -p NTPSynchronized --value 2>/dev/null
-        echo "===LOG==="; grep -rhE "^[^#].*@@?[0-9]" /etc/rsyslog.conf /etc/rsyslog.d/ 2>/dev/null
+    sys_data=$(run_debian "$host" '
+        echo "===SSHD==="
+        sudo -n sshd -T 2>/dev/null || cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null
+        echo "===FW==="
+        sudo -n ufw status 2>/dev/null || sudo -n nft list ruleset 2>/dev/null | head -n 5
+        echo "===F2B==="
+        systemctl is-active fail2ban 2>/dev/null || systemctl is-active sshguard 2>/dev/null || echo "inactive"
+        echo "===UID0==="
+        awk -F: "(\$3 == 0) {print \$1}" /etc/passwd
+        echo "===EMPTYPWD==="
+        sudo -n awk -F: "(\$2 == \"\") {print \$1}" /etc/shadow 2>/dev/null || echo "NO_SUDO"
+        echo "===NTP==="
+        timedatectl show -p NTPSynchronized --value 2>/dev/null || echo "unknown"
+        echo "===UPDATES==="
+        systemctl is-enabled unattended-upgrades 2>/dev/null || echo "disabled"
+        echo "===LOG==="
+        grep -rhE "^[^#].*@@?[0-9a-zA-Z]" /etc/rsyslog.conf /etc/rsyslog.d/ 2>/dev/null
     ')
 
     if [[ -z "$sys_data" ]]; then
-        err "No se pudo conectar o obtener datos de $name ($host)."
+        err "No se pudo obtener la config de $name ($host). Verifica SSH/credenciales."
         return
     fi
 
@@ -351,46 +377,86 @@ audit_linux() {
         echo ""
     } > "$report"
 
-    # Check 1: PermitRootLogin
-    if echo "$sys_data" | grep -qiE "^permitrootlogin\s+no"; then
+    local sshd_blk fw_blk f2b_blk uid0_blk emptypwd_blk ntp_blk updates_blk log_blk
+    sshd_blk=$(echo "$sys_data" | sed -n '/===SSHD===/,/===FW===/p')
+    fw_blk=$(echo "$sys_data" | sed -n '/===FW===/,/===F2B===/p')
+    f2b_blk=$(echo "$sys_data" | sed -n '/===F2B===/,/===UID0===/p')
+    uid0_blk=$(echo "$sys_data" | sed -n '/===UID0===/,/===EMPTYPWD===/p' | grep -v "===")
+    emptypwd_blk=$(echo "$sys_data" | sed -n '/===EMPTYPWD===/,/===NTP===/p' | grep -v "===")
+    ntp_blk=$(echo "$sys_data" | sed -n '/===NTP===/,/===UPDATES===/p' | grep -v "===")
+    updates_blk=$(echo "$sys_data" | sed -n '/===UPDATES===/,/===LOG===/p' | grep -v "===")
+    log_blk=$(echo "$sys_data" | sed -n '/===LOG===/,$p' | grep -v "===")
+
+    # Check 1: Root SSH login deshabilitado
+    if echo "$sshd_blk" | grep -qiE "^\s*permitrootlogin\s+no"; then
         ok "[PASS] $name: Root login por SSH deshabilitado"
         echo "[PASS] Root SSH login deshabilitado" >> "$report"
     else
-        err "[FAIL] $name: PermitRootLogin no está en 'no'"
-        echo "[FAIL] PermitRootLogin habilitado o por defecto" >> "$report"
+        err "[FAIL] $name: PermitRootLogin habilitado o por defecto"
+        echo "[FAIL] PermitRootLogin no está en 'no'" >> "$report"
     fi
 
-    # Check 2: Firewall activo
-    if echo "$sys_data" | grep -qiE "Status: active|running"; then
-        ok "[PASS] $name: Firewall host activo"
+    # Check 2: SSH password authentication deshabilitado
+    if echo "$sshd_blk" | grep -qiE "^\s*passwordauthentication\s+no"; then
+        ok "[PASS] $name: Autenticación SSH por password deshabilitada"
+        echo "[PASS] PasswordAuthentication deshabilitado" >> "$report"
+    else
+        warn "[WARN] $name: Autenticación SSH por password habilitada (preferir llaves)"
+        echo "[WARN] PasswordAuthentication habilitado" >> "$report"
+    fi
+
+    # Check 3: SSH idle timeout configurado
+    if echo "$sshd_blk" | grep -qiE "^\s*clientaliveinterval\s+[1-9][0-9]*"; then
+        ok "[PASS] $name: Timeout de sesión SSH (ClientAliveInterval) configurado"
+        echo "[PASS] ClientAliveInterval configurado" >> "$report"
+    else
+        err "[FAIL] $name: Sin timeout de inactividad en SSH"
+        echo "[FAIL] Sin ClientAliveInterval configurado" >> "$report"
+    fi
+
+    # Check 4: Firewall local activo (ufw / nftables)
+    if echo "$fw_blk" | grep -qiE "Status: active|table inet|chain input"; then
+        ok "[PASS] $name: Firewall local activo"
         echo "[PASS] Firewall host activo" >> "$report"
     else
-        err "[FAIL] $name: Firewall host inactivo o no detectado"
+        err "[FAIL] $name: Firewall local inactivo o sin reglas"
         echo "[FAIL] Firewall host inactivo" >> "$report"
     fi
 
-    # Check 3: Fail2ban
-    if echo "$sys_data" | grep -q "^active$"; then
-        ok "[PASS] $name: Fail2ban activo (protección brute-force)"
-        echo "[PASS] Fail2ban activo" >> "$report"
+    # Check 5: Protección brute-force (Fail2ban / SSHGuard)
+    if echo "$f2b_blk" | grep -q "^active$"; then
+        ok "[PASS] $name: Protección brute-force (Fail2ban/SSHGuard) activa"
+        echo "[PASS] Fail2ban/SSHGuard activo" >> "$report"
     else
-        warn "[WARN] $name: Fail2ban no activo"
-        echo "[WARN] Fail2ban no activo" >> "$report"
+        err "[FAIL] $name: Sin Fail2ban o SSHGuard activo"
+        echo "[FAIL] Sin protección brute-force activa" >> "$report"
     fi
 
-    # Check 4: Cuentas UID 0
-    local uid0_users
-    uid0_users=$(echo "$sys_data" | sed -n '/===UID0===/,/===NTP===/p' | grep -v "===" | tr '\n' ' ')
-    if [[ "$uid0_users" == "root " || "$uid0_users" == "root" ]]; then
+    # Check 6: Solo 'root' con UID 0
+    local uid0_clean
+    uid0_clean=$(echo "$uid0_blk" | xargs)
+    if [[ "$uid0_clean" == "root" ]]; then
         ok "[PASS] $name: Solo 'root' tiene UID 0"
         echo "[PASS] Solo root tiene UID 0" >> "$report"
     else
-        err "[FAIL] $name: Múltiples cuentas con UID 0 ($uid0_users)"
-        echo "[FAIL] Múltiples cuentas UID 0: $uid0_users" >> "$report"
+        err "[FAIL] $name: Múltiples cuentas con UID 0 ($uid0_clean)"
+        echo "[FAIL] Múltiples cuentas UID 0: $uid0_clean" >> "$report"
     fi
 
-    # Check 5: NTP sincronizado
-    if echo "$sys_data" | grep -q "^yes$"; then
+    # Check 7: Sin contraseñas vacías en /etc/shadow
+    if echo "$emptypwd_blk" | grep -q "NO_SUDO"; then
+        warn "[WARN] $name: No se pudo leer /etc/shadow (requiere sudo sin password)"
+        echo "[WARN] /etc/shadow no verificado (sin sudo NOPASSWD)" >> "$report"
+    elif [[ -z "$(echo "$emptypwd_blk" | xargs)" ]]; then
+        ok "[PASS] $name: Sin cuentas con contraseña vacía"
+        echo "[PASS] Sin contraseñas vacías" >> "$report"
+    else
+        err "[FAIL] $name: Cuentas con password vacío ($emptypwd_blk)"
+        echo "[FAIL] Cuentas con password vacío: $emptypwd_blk" >> "$report"
+    fi
+
+    # Check 8: Sincronización NTP activa
+    if echo "$ntp_blk" | grep -q "^yes$"; then
         ok "[PASS] $name: NTP sincronizado"
         echo "[PASS] NTP sincronizado" >> "$report"
     else
@@ -398,20 +464,34 @@ audit_linux() {
         echo "[FAIL] NTP no sincronizado" >> "$report"
     fi
 
-    # Check 6: Syslog remoto
-    if echo "$sys_data" | sed -n '/===LOG===/,$p' | grep -qE "@@?[0-9]"; then
-        ok "[PASS] $name: Forwarding a syslog remoto configurado"
-        echo "[PASS] Syslog remoto configurado" >> "$report"
+    # Check 9: Actualizaciones automáticas de seguridad (unattended-upgrades)
+    if echo "$updates_blk" | grep -q "^enabled$"; then
+        ok "[PASS] $name: unattended-upgrades habilitado"
+        echo "[PASS] unattended-upgrades habilitado" >> "$report"
     else
-        err "[FAIL] $name: SIN forwarding a syslog remoto"
-        echo "[FAIL] Sin syslog remoto" >> "$report"
+        warn "[WARN] $name: unattended-upgrades no habilitado"
+        echo "[WARN] unattended-upgrades deshabilitado" >> "$report"
+    fi
+
+    # Check 10: Reenvío de logs a syslog remoto (rsyslog)
+    if [[ -n "$(echo "$log_blk" | xargs)" ]]; then
+        ok "[PASS] $name: Logging a servidor remoto configurado"
+        echo "[PASS] Logging remoto configurado" >> "$report"
+    else
+        err "[FAIL] $name: SIN logging remoto (rsyslog)"
+        echo "[FAIL] Sin logging remoto" >> "$report"
     fi
 
     echo ""
     info "Reporte guardado en: $report"
+    echo ""
 }
 
-[[ -n "$LAB_LINUX_IP" ]] && audit_linux "$LAB_LINUX_IP" "linux-srv"
+for entry in "${LAB_DEBIAN_SERVERS[@]}"; do
+    srv_name="${entry%%:*}"
+    srv_ip="${entry##*:}"
+    audit_debian "$srv_ip" "$srv_name"
+done
 
 # ------------------------------------------------------------------------------
 # PASO 4: Reporte consolidado
