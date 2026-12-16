@@ -214,7 +214,7 @@ if [[ -n "$(echo "$LOG_BLOCK" | xargs)" ]]; then
     ok "[PASS] Logging: Reenvío de logs (rsyslog) configurado"
     echo "[PASS] Syslog remoto configurado" >> "$REPORT"
 else
-    warn "[WARN] Logging: Sin reenvío de logs a servidor remoto (normal en home lab)"
+    warn "[WARN] Logging: Sin reenvío de logs a servidor remoto"
     echo "[WARN] Sin syslog remoto" >> "$REPORT"
 fi
 
